@@ -33,18 +33,28 @@ export const getFetchClient = (config: Config): {
     // IPv6 rotation generates a unique localAddress for each request to help
     // avoid YouTube's "Please login" errors
     if (proxyAddress || ipv6Block) {
-        // For proxy-only (no IPv6 rotation), reuse a single client
-        const reusableClient = proxyAddress && !ipv6Block
-            ? Deno.createHttpClient({ proxy: { url: proxyAddress } })
-            : undefined;
+        // For proxy-only (no IPv6 rotation), reuse a single client. It is
+        // created on first use, so callers that always bring their own
+        // client (e.g. the videoplayback proxy) never allocate it.
+        const useReusableClient = Boolean(proxyAddress && !ipv6Block);
+        let reusableClient: Deno.HttpClient | undefined;
 
         return async (
             input: FetchInputParameter,
-            init?: RequestInit,
+            init?: FetchInitParameterWithClient,
         ) => {
+            // The caller brought its own client (already configured with the
+            // proxy / IPv6 address), so it also owns closing it.
+            if (init && "client" in init && init.client) {
+                return fetchShim(config, retryOptions, input, init);
+            }
+
             let client: Deno.HttpClient;
 
-            if (reusableClient) {
+            if (useReusableClient) {
+                reusableClient ??= Deno.createHttpClient({
+                    proxy: { url: proxyAddress as string },
+                });
                 client = reusableClient;
             } else {
                 const clientOptions: Deno.CreateHttpClientOptions = {};
@@ -62,10 +72,12 @@ export const getFetchClient = (config: Config): {
                 headers: init?.headers,
                 method: init?.method,
                 body: init?.body,
+                redirect: init?.redirect,
+                signal: init?.signal,
             });
 
             // If using a reusable client, return directly without closing
-            if (reusableClient) {
+            if (useReusableClient) {
                 return new Response(fetchRes.body, {
                     status: fetchRes.status,
                     headers: fetchRes.headers,
@@ -119,14 +131,21 @@ function fetchShim(
     const fetchTimeout = config.networking.fetch?.timeout_ms;
     const fetchRetry = config.networking.fetch?.retry?.enabled;
 
-    const callFetch = () =>
-        fetch(input, {
-            // only set the AbortSignal if the timeout is supplied in the config
-            signal: fetchTimeout
-                ? AbortSignal.timeout(Number(fetchTimeout))
-                : null,
+    const callFetch = () => {
+        // A fresh timeout for every attempt (only if it is supplied in the
+        // config), combined with the caller's signal when there is one, so a
+        // caller-provided signal does not drop the timeout and a timed-out
+        // attempt does not make the retries fail immediately.
+        const signals: AbortSignal[] = [];
+        if (fetchTimeout) {
+            signals.push(AbortSignal.timeout(Number(fetchTimeout)));
+        }
+        if (init?.signal) signals.push(init.signal);
+        return fetch(input, {
             ...(init || {}),
+            signal: signals.length > 0 ? AbortSignal.any(signals) : null,
         });
+    };
     // if retry enabled, call retry with the fetch shim, otherwise pass the fetch shim back directly
     return fetchRetry ? retry(callFetch, retryOptions) : callFetch();
 }
